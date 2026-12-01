@@ -903,10 +903,25 @@ pub mod gateway_app {
         (kept, dropped)
     }
 
-    /// Extract the request's API credential and fingerprint it:
-    /// anthropic.messages -> x-api-key header; openai.* -> Authorization
-    /// Bearer. None when the request carried no credential (internal
-    /// probes) — no error, no field.
+    /// The `Authorization: Bearer <key>` credential. Other schemes (Basic,
+    /// Digest, ...) are not API credentials here; an empty key is none.
+    fn bearer_credential(header_get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        header_get("authorization").and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .map(str::to_string)
+                .filter(|k| !k.is_empty())
+        })
+    }
+
+    /// Extract the request's API credential and fingerprint it.
+    /// anthropic.messages -> `x-api-key` (the Anthropic SDK / Claude Code
+    /// shape), falling back to `Authorization: Bearer` when `x-api-key` is
+    /// absent or blank — the relay shape (`ANTHROPIC_AUTH_TOKEN`, and
+    /// sub2api / new-api style gateways serve `/v1/messages` under Bearer).
+    /// When both carriers are present `x-api-key` wins, so every fingerprint
+    /// computed before the fallback existed is unchanged. openai.* ->
+    /// Authorization Bearer. No credential (internal probes) — no error, no
+    /// field.
     fn request_api_key_fp(
         protocol: &str,
         header_get: &dyn Fn(&str) -> Option<String>,
@@ -914,13 +929,10 @@ pub mod gateway_app {
     ) -> String {
         let key = if protocol == "anthropic.messages" {
             header_get("x-api-key")
+                .filter(|k| !k.trim().is_empty())
+                .or_else(|| bearer_credential(header_get))
         } else {
-            header_get("authorization").and_then(|v| {
-                v.strip_prefix("Bearer ")
-                    .map(str::to_string)
-                    // Non-Bearer schemes are not API credentials here.
-                    .filter(|k| !k.is_empty())
-            })
+            bearer_credential(header_get)
         };
         match key {
             Some(k) if !k.trim().is_empty() => api_key_fp(k.trim(), salt),
@@ -2172,6 +2184,109 @@ pub mod gateway_app {
             assert_eq!(cut.chars().count(), 256);
             assert!(cut.ends_with('\u{4e2d}'));
             assert_eq!(cut.len(), 258, "255 ASCII + one 3-byte codepoint");
+        }
+    }
+
+    /// Credential-carrier pins for `request_api_key_fp`: anthropic.messages
+    /// reads `x-api-key` first and falls back to `Authorization: Bearer`
+    /// (the relay shape — v0.3.5 missed it, so every Bearer-authenticated
+    /// `/v1/messages` turn exported without a `client_key_fp`); openai.* reads
+    /// Bearer only; non-Bearer schemes are never fingerprinted.
+    #[cfg(test)]
+    mod credential_carrier_tests {
+        use super::*;
+
+        const SALT: &str = "salt";
+
+        fn headers(
+            pairs: &'static [(&'static str, &'static str)],
+        ) -> impl Fn(&str) -> Option<String> {
+            move |name| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        }
+
+        #[test]
+        fn anthropic_messages_fingerprints_the_bearer_carrier() {
+            let via_x_api_key = request_api_key_fp(
+                "anthropic.messages",
+                &headers(&[("x-api-key", "sk-1")]),
+                SALT,
+            );
+            let via_bearer = request_api_key_fp(
+                "anthropic.messages",
+                &headers(&[("authorization", "Bearer sk-1")]),
+                SALT,
+            );
+            let openai_bearer = request_api_key_fp(
+                "openai.chat_completions",
+                &headers(&[("authorization", "Bearer sk-1")]),
+                SALT,
+            );
+            assert!(!via_bearer.is_empty(), "messages + Bearer must fingerprint");
+            assert_eq!(
+                via_bearer, via_x_api_key,
+                "same key, either carrier => same fp"
+            );
+            assert_eq!(
+                via_bearer, openai_bearer,
+                "same key across protocols => same fp"
+            );
+        }
+
+        #[test]
+        fn x_api_key_is_primary_and_a_blank_one_falls_through() {
+            let both = request_api_key_fp(
+                "anthropic.messages",
+                &headers(&[("x-api-key", "sk-1"), ("authorization", "Bearer sk-2")]),
+                SALT,
+            );
+            let x_only = request_api_key_fp(
+                "anthropic.messages",
+                &headers(&[("x-api-key", "sk-1")]),
+                SALT,
+            );
+            assert_eq!(
+                both, x_only,
+                "x-api-key wins when both carriers are present"
+            );
+            let blank_x = request_api_key_fp(
+                "anthropic.messages",
+                &headers(&[("x-api-key", "  "), ("authorization", "Bearer sk-2")]),
+                SALT,
+            );
+            let bearer_only = request_api_key_fp(
+                "anthropic.messages",
+                &headers(&[("authorization", "Bearer sk-2")]),
+                SALT,
+            );
+            assert_eq!(
+                blank_x, bearer_only,
+                "a blank x-api-key is no credential: Bearer answers"
+            );
+        }
+
+        #[test]
+        fn non_bearer_schemes_and_empty_carriers_are_no_credential() {
+            for (proto, hdrs) in [
+                (
+                    "anthropic.messages",
+                    &[("authorization", "Basic dXNlcjpwYXNz")][..],
+                ),
+                ("anthropic.messages", &[("authorization", "Bearer ")][..]),
+                ("anthropic.messages", &[("x-api-key", "")][..]),
+                (
+                    "openai.chat_completions",
+                    &[("authorization", "Basic dXNlcjpwYXNz")][..],
+                ),
+                ("openai.chat_completions", &[("x-api-key", "sk-1")][..]),
+            ] {
+                let fp = request_api_key_fp(proto, &headers(hdrs), SALT);
+                assert!(fp.is_empty(), "{proto} {hdrs:?} must not fingerprint: {fp}");
+            }
         }
     }
 

@@ -5,6 +5,20 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.1] - 2026-12-01
+
+### 修复
+
+- **`client_key_fp` 补齐 `anthropic.messages` + `Authorization: Bearer` 组合**：
+  v0.3.5 的提取规则对 `/v1/messages` 只读 `x-api-key`，经中转（sub2api /
+  new-api 类网关）或 `ANTHROPIC_AUTH_TOKEN`——即 Bearer 鉴权——访问 Messages
+  API 的 turn 全部以空指纹导出，key 复用关联对这部分流量失效。现在
+  `anthropic.messages` 先读 `x-api-key`，缺省或空白时回落 `Authorization:
+  Bearer`；两者同在时 `x-api-key` 优先（既有指纹不变）。`openai.*` 仍只读
+  Bearer；非 Bearer 方案（Basic 等）一律不参与。钉子：`tests/api_key_fp.rs`
+  wire 用例新增 messages+Bearer 同指纹与双载体优先级两条；单元钉子覆盖回落、
+  优先级、空白回落与非 Bearer 方案。
+
 ## [0.4.0] - 2026-10-23
 
 ### 破坏性变更
