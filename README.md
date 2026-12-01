@@ -141,6 +141,7 @@ compose 以 `gateway --config /etc/atg/atg.toml` 启动，`./atg/` 目录以只�
 - **公式（可复算）**：`sha256(salt || key)` 的 UTF-8 字节流，取结果前 16 个 hex 字符
 - **salt**：配置文件键 `api_key.salt`（密钥；在 `/__atg/config`、日志、记录中恒显示为 `"***"`）
 - **复算**：`gateway key-fp --config /etc/atg/atg.toml <api-key>`（与运行时同一代码路径、同一 salt 来源，输出即 trace 里的 client_key_fp）
+- **凭据载体**：`anthropic.messages` → `x-api-key`，缺省或空白时回落 `Authorization: Bearer`（`ANTHROPIC_AUTH_TOKEN` / sub2api、new-api 类中转的形态）；两者同在时 `x-api-key` 优先；`openai.*` → `Authorization: Bearer`；非 Bearer 方案不参与
 - 无凭据请求（内部探针）→ 字段缺省，不报错
 
 ### Header 证据面（hdr.*）

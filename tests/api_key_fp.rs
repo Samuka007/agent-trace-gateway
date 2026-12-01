@@ -68,6 +68,27 @@ async fn api_key_fingerprint_wire() {
         r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"fp-anthropic"}]}"#,
     )
     .await;
+    // anthropic.messages under Authorization: Bearer — the relay shape
+    // (ANTHROPIC_AUTH_TOKEN / sub2api-style gateways serve /v1/messages
+    // under Bearer): same key => same fingerprint as both carriers above.
+    post(
+        "/v1/messages",
+        &[auth, ("x-claude-code-session-id", "fp-sess-3")],
+        r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"fp-anthropic-bearer"}]}"#,
+    )
+    .await;
+    // Both carriers on one /v1/messages turn: x-api-key is primary, so the
+    // Bearer-side key never leaks into the fingerprint.
+    post(
+        "/v1/messages",
+        &[
+            ("authorization", "Bearer sk-other-2"),
+            ("x-api-key", "sk-shared-1"),
+            ("x-claude-code-session-id", "fp-sess-4"),
+        ],
+        r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"fp-anthropic-both"}]}"#,
+    )
+    .await;
     // Different key -> DIFFERENT fingerprint.
     post(
         "/v1/chat",
@@ -87,6 +108,8 @@ async fn api_key_fingerprint_wire() {
     let b = poll_record("fp-anthropic").await;
     let c = poll_record("fp-other").await;
     let d = poll_record("fp-none").await;
+    let e = poll_record("fp-anthropic-bearer").await;
+    let f = poll_record("fp-anthropic-both").await;
 
     let fp = |r: &serde_json::Value| r["api_key_fp"].as_str().unwrap_or_default().to_string();
     assert_eq!(fp(&a).len(), 16, "16 hex chars: {a:?}");
@@ -97,6 +120,16 @@ async fn api_key_fingerprint_wire() {
     );
     assert_ne!(fp(&a), fp(&c), "different key => different fingerprint");
     assert!(fp(&d).is_empty(), "no credential => no field: {d:?}");
+    assert_eq!(
+        fp(&e),
+        fp(&a),
+        "messages + Bearer => same fingerprint as the x-api-key carrier"
+    );
+    assert_eq!(
+        fp(&f),
+        fp(&a),
+        "x-api-key wins when /v1/messages carries both carriers"
+    );
 
     // CLI recomputation guarantee: the `gateway key-fp --config` subcommand
     // calls the same public function the runtime uses — with the salt from
