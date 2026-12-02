@@ -5,6 +5,29 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- **零停机升级（pingora upgrade 协议）**：`gateway --upgrade` 经 unix socket
+  继承监听 FD，旧实例 SIGQUIT 后排空退出；`--daemon`（二进制 fork，库永不
+  fork）；结构键 `server.upgrade_sock` / `server.pid_file` /
+  `server.grace_period_seconds`；孤立 SIGQUIT 守卫（无活后继或 upgrade socket
+  不在时，QUIT 记日志并忽略，转发不中断）；交接阶段结束后通过 sd-notify
+  `MAINPID=` 向活着的后继移交主 pid；优雅关停时在有界超时内尽力通过 HTTP 发出
+  OTLP 导出尾批（不可达或超时未发出的记录按 fail-open 丢弃并计数）；
+  `/__atg/health` 新增 `pid`；
+  `deploy/systemd/atg.service` systemd unit（升级 = `systemctl reload atg`）。
+  钉子：`tests/upgrade_handover.rs`（两进程 FD 交接 wire 测试）、
+  `tests/upgrade_stray_quit.rs`、`tests/export_shutdown.rs`、
+  `tests/serve_flags_cli.rs`。
+
+### 破坏性变更
+
+- **完整文件契约新增三个必填键**：`server.upgrade_sock` /
+  `server.pid_file` / `server.grace_period_seconds`（空字符串 = 禁用）。
+  旧 `atg.toml` 需补齐，否则 `config check` / 启动 exit 2。
+
 ## [0.4.1] - 2026-12-01
 
 ### 修复

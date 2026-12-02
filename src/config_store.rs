@@ -9,9 +9,11 @@
 //! line.
 //!
 //! Structural keys (`server.listen`, `server.worker_threads`, `trace.mode`,
-//! `export.workers`) cannot take effect in a running process: on reload a
-//! changed structural key is NOT applied (the running value is kept) and is
-//! reported in the snapshot's `restart_required` — never silently ignored.
+//! `export.workers`, `server.upgrade_sock`, `server.pid_file`,
+//! `server.grace_period_seconds`) cannot take effect in a running process:
+//! on reload a changed structural key is NOT applied (the running value is
+//! kept) and is reported in the snapshot's `restart_required` — never
+//! silently ignored.
 use crate::config::{load, Config, Loaded};
 use parking_lot::RwLock;
 use std::path::PathBuf;
@@ -40,6 +42,9 @@ struct RunningStructural {
     worker_threads: u64,
     export_workers: u64,
     trace_mode: String,
+    upgrade_sock: String,
+    pid_file: String,
+    grace_period_seconds: u64,
 }
 
 /// Hot keys — everything not structural, with the dotted file key it is
@@ -66,6 +71,9 @@ const STRUCTURAL_KEYS: &[&str] = &[
     "server.worker_threads",
     "trace.mode",
     "export.workers",
+    "server.upgrade_sock",
+    "server.pid_file",
+    "server.grace_period_seconds",
 ];
 
 /// What one reload changed.
@@ -101,6 +109,9 @@ impl ConfigStore {
             worker_threads: u64::from(loaded.config.server.worker_threads),
             export_workers: loaded.config.export.workers,
             trace_mode: loaded.config.trace.mode.clone(),
+            upgrade_sock: loaded.config.server.upgrade_sock.clone(),
+            pid_file: loaded.config.server.pid_file.clone(),
+            grace_period_seconds: loaded.config.server.grace_period_seconds,
         };
         Arc::new(Self {
             inner: RwLock::new(Arc::new(Snapshot {
@@ -233,6 +244,9 @@ fn diff(
         running.worker_threads != u64::from(new.server.worker_threads),
         running.trace_mode != new.trace.mode,
         running.export_workers != new.export.workers,
+        running.upgrade_sock != new.server.upgrade_sock,
+        running.pid_file != new.server.pid_file,
+        running.grace_period_seconds != new.server.grace_period_seconds,
     ];
     let restart_required: Vec<&'static str> = STRUCTURAL_KEYS
         .iter()
@@ -322,6 +336,60 @@ mod tests {
     }
 
     #[test]
+    fn reload_grace_period_reports_restart_and_keeps_running_value() {
+        let path =
+            std::env::temp_dir().join(format!("atg-store-test-grace-{}.toml", std::process::id()));
+        std::fs::write(&path, test_support::MINIMAL_TOML).unwrap();
+        let store = ConfigStore::new(crate::config::load(&path).unwrap());
+        let running = store.snapshot();
+        let changed = test_support::MINIMAL_TOML.replacen(
+            "grace_period_seconds = 300",
+            "grace_period_seconds = 30",
+            1,
+        );
+        std::fs::write(&path, changed).unwrap();
+
+        let report = store.reload().expect("reload applies");
+        assert_eq!(report.restart_required, vec!["server.grace_period_seconds"]);
+        let current = store.snapshot();
+        assert_eq!(current.restart_required, report.restart_required);
+        // The current snapshot describes the file, not the pinned running value.
+        assert_eq!(current.cfg.server.grace_period_seconds, 30);
+        assert_eq!(running.cfg.server.grace_period_seconds, 300);
+        assert_eq!(store.structural.grace_period_seconds, 300);
+        assert_eq!(
+            store
+                .reload()
+                .expect("unchanged file still loads")
+                .restart_required,
+            report.restart_required,
+            "the restart requirement persists until the file matches the running value"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn upgrade_settings_are_structural_not_hot() {
+        let store = ConfigStore::from_config(test_support::parse_minimal());
+        let old = store.snapshot();
+        let mut new = old.cfg.as_ref().clone();
+        new.server.upgrade_sock = "/run/atg/upgrade.sock".to_string();
+        new.server.pid_file = "/run/atg/atg.pid".to_string();
+        new.server.grace_period_seconds = 30;
+        let (applied, restart_required) = diff(&old.cfg, &new, &store.structural);
+        assert!(applied.is_empty());
+        assert_eq!(
+            restart_required,
+            vec![
+                "server.upgrade_sock",
+                "server.pid_file",
+                "server.grace_period_seconds",
+            ]
+        );
+        assert!(restart_required.iter().all(|key| !HOT_KEYS.contains(key)));
+    }
+
+    #[test]
     fn diff_identifies_all_hot_keys() {
         let mut new = test_support::parse_minimal();
         new.server.upstream = "10.0.0.9:9999".to_string();
@@ -345,6 +413,9 @@ mod tests {
             worker_threads: u64::from(new.server.worker_threads),
             export_workers: new.export.workers,
             trace_mode: new.trace.mode.clone(),
+            upgrade_sock: new.server.upgrade_sock.clone(),
+            pid_file: new.server.pid_file.clone(),
+            grace_period_seconds: new.server.grace_period_seconds,
         };
         let old = test_support::parse_minimal();
         let (applied, restart_required) = diff(&old, &new, &running);
@@ -382,6 +453,9 @@ mod tests {
             worker_threads: 1,
             export_workers: 4,
             trace_mode: "full".to_string(),
+            upgrade_sock: String::new(),
+            pid_file: String::new(),
+            grace_period_seconds: 300,
         };
         let mut old = old;
         old.server.listen = "127.0.0.1:7777".to_string();

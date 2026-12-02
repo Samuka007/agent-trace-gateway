@@ -29,7 +29,30 @@ check them FIRST:
    table field class (text, tools, usage, error, session), not just the
    table reader.
 
-Both were found by E2E (otel-col wire inspection) and cross-path self-audit,
+3. **Upgrade contract (zero-downtime, pingora upgrade protocol)**: once the
+   signal streams are installed, a SIGQUIT without both a live (non-zombie)
+   successor and an upgrade socket is logged and ignored. FD hand-over is
+   proven only by the two-process wire test (`tests/upgrade_handover.rs`:
+   zero refused connections, `/__atg/health` reports the successor's pid,
+   the old process exits 0 after grace). No thread/runtime may exist before
+   the daemon fork (the binary forks, the library never); the exporter tail
+   flush on graceful shutdown is bounded and fail-open, not persistence;
+   systemd main-pid hand-over is attempted only after the FD transfer phase
+   and only for a live successor. Gate checks on every change to `run()`, the
+   signal watch, or `process.rs`:
+   - An upgrade candidate publishes only `<pid_file>.pending` before
+     bootstrap and promotes it to `server.pid_file` only after bootstrap
+     returns with the listener FDs.
+   - No live successor after the transfer phase means the retiree exits
+     nonzero after the bounded exporter flush (`Restart=on-failure` recovery).
+   - SIGTERM/SIGINT preempt the SIGQUIT candidate wait.
+   - Run the handover wire test with `Transfer-Encoding: chunked` SSE
+     fixtures and de-chunk the response in the client. The relay buffers
+     `Content-Length` responses until completion (v0.4.1 behavior), so those
+     fixtures cannot prove that an in-flight stream survives the hand-over.
+
+The first two were found by E2E (otel-col wire inspection) and cross-path
+self-audit,
 not by unit-shape review. Prefer wire-level assertions in `tests/otlp_export.rs`
 for anything that crosses the export boundary.
 

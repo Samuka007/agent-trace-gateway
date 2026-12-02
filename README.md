@@ -55,13 +55,14 @@
 ## 生产流量拓扑
 
 ```
-生产 compose 栈（docs/deployments/ 形态）：
-Caddy（TLS 边缘）→ agent-trace-gateway 容器 → sub2api 容器 → 模型上游
+生产栈（首选 systemd 单实例；docs/deployments/ 形态的 compose 栈仍受支持）：
+Caddy（TLS 边缘）→ agent-trace-gateway（systemd，单实例）→ sub2api → 模型上游
                           └─ OTLP → OTel Collector → Langfuse
 ```
 
-- Caddy 终结客户端 TLS，模型路由指向网关容器；网关配置 `server.upstream` 填 sub2api 容器名:端口（compose 内网 DNS）；
-- 容器 `restart: unless-stopped` 自动拉起；持续不健康时人工切 Caddy 路由回直指 sub2api 即回滚；
+- Caddy 终结客户端 TLS，模型路由指向网关；网关配置 `server.upstream` 填 sub2api 地址:端口；
+- systemd 部署（`deploy/systemd/atg.service`）：`Restart=on-failure` 自动拉起；compose 仍可用，但 compose 的 restart/stop 有连接被拒窗口，不是零停机（零停机升级走 systemd，见下「零停机升级」）；
+- 回滚：Caddy 路由切回直指 sub2api，或 `systemctl stop atg`——网关可随时停止，不触碰业务流量；
 - **单实例部署**：前缀拼接器是进程内有状态设计，多实例会分裂拼接状态；多实例演进的前置条件是 sticky routing 或共享状态（当前列为非目标）；
 - 网关只持有转发所需最小信息：不读 sub2api 数据库、不调其内部 API，鉴权仍由 sub2api 执行。
 
@@ -113,8 +114,8 @@ compose 以 `gateway --config /etc/atg/atg.toml` 启动，`./atg/` 目录以只�
 
 | 端点 | 内容 |
 |---|---|
-| `GET /__atg/health` | 自证 + 健康计数（JSON）：`version` / `variant`(`prod`\|`bench`) / `trace_mode`(`full`\|`off`)、导出计数与队列深度、排队面（`inflight` / `inflight_high_water` / `awaiting_upstream` / `worker_threads`）、串联表状态（`stitch_entries` / `stitch_capacity` / `stitch_expired_total` / `stitch_evicted_total`）、锁归因（`stitch_wait_ns_total` / `stitch_hold_ns_total` / `store_wait_ns_total` / `store_hold_ns_total`）、turns 计数、配置自证（`config_path` / `config_sha256` / `config_generation` / `config_loaded_at_ms` / `config_restart_required` / `config_reload_failures`） |
-| `GET /__atg/config` | 只读配置视图（v0.4.0）：`config`（文件路径、sha256、generation、restart_required、reload_failures）+ `effective`（18 键生效值，`api_key.salt` 恒为 `"***"`）+ `structural`（四个结构键的**运行中**值 vs 文件值） |
+| `GET /__atg/health` | 自证 + 健康计数（JSON）：`version` / `pid`（进程号，零停机升级交接后即变） / `variant`(`prod`\|`bench`) / `trace_mode`(`full`\|`off`)、导出计数与队列深度、排队面（`inflight` / `inflight_high_water` / `awaiting_upstream` / `worker_threads`）、串联表状态（`stitch_entries` / `stitch_capacity` / `stitch_expired_total` / `stitch_evicted_total`）、锁归因（`stitch_wait_ns_total` / `stitch_hold_ns_total` / `store_wait_ns_total` / `store_hold_ns_total`）、turns 计数、配置自证（`config_path` / `config_sha256` / `config_generation` / `config_loaded_at_ms` / `config_restart_required` / `config_reload_failures`） |
+| `GET /__atg/config` | 只读配置视图（v0.4.0）：`config`（文件路径、sha256、generation、restart_required、reload_failures）+ `effective`（21 键生效值，`api_key.salt` 恒为 `"***"`）+ `structural`（七个结构键的**运行中**值 vs 文件值） |
 | `GET /__atg/metrics` | Prometheus 文本（v0.3.12）：`atg_info` 自证标签（version/variant/trace_mode/trace_tag）、排队/背压 gauge、OTLP 导出计数与队列、四段耗时直方图 |
 | `GET /__atg/records` | 进程内已收集 turn 记录 JSON 快照（调试用，内存有界） |
 
@@ -175,7 +176,7 @@ env 残留不会改变任何行为，但也不会生效。
 
 ### 文件契约
 
-- **完整文件**：18 键缺一不可（没有隐式默认值，不存在"只写想改的键"）；
+- **完整文件**：21 键缺一不可（没有隐式默认值，不存在"只写想改的键"）；
 - **`version = 1` 必填**：未知版本是硬错误；
 - **未知键拒绝**（每一层 `deny_unknown_fields`）——拼写错误在启动时即暴露；
 - **值域校验**：`stitch.capacity` / `stitch.ttl_ms` 不再接受 `0`（v0.3.13 env
@@ -184,10 +185,10 @@ env 残留不会改变任何行为，但也不会生效。
 - 启动时任何配置错误都是致命的，统一一行 stderr 并 exit 2：
   `agent-trace-gateway: config error: <detail> (file: <path>)`。
 
-### 完整示例（生产 canary 18 键）
+### 完整示例（生产 canary 21 键）
 
 ```toml
-# agent-trace-gateway 配置文件（完整文件契约：18 键缺一不可，未知键拒绝）
+# agent-trace-gateway 配置文件（完整文件契约：21 键缺一不可，未知键拒绝）
 version = 1
 
 [server]
@@ -196,6 +197,9 @@ upstream = "http://sub2api:8080"  # 热键：reload 后新请求即切上游
 sni = ""                          # 热键；空 = 取上游 host
 worker_threads = 1                # 结构键；>1 是显式 opt-in（见 ATG#1）
 max_ws_frame_payload = 0          # 热键；0 = 不限
+upgrade_sock = "/run/atg/upgrade.sock"  # 结构键；零停机升级的监听 FD 交接套接字（绝对路径 ≤ 107 字节 = AF_UNIX sun_path 上限）
+pid_file = "/run/atg/atg.pid"     # 结构键；pid 文件——升级守卫读它确认活后继，systemd PIDFile 同源
+grace_period_seconds = 300        # 结构键；pingora 优雅排空窗口（SIGTERM/SIGQUIT；0..=86400）
 
 [trace]
 tag = "line:atg"                  # 热键
@@ -244,10 +248,18 @@ snapshot），失败则**旧配置继续服务**并计入 `reload_failures`。
 | `stitch.capacity` / `stitch.ttl_ms` | |
 | `api_key.salt` | |
 | `export.otlp_endpoint` / `export.max_inflight` | |
+| | `server.upgrade_sock` |
+| | `server.pid_file` |
+| | `server.grace_period_seconds` |
 
 `export.workers` 之所以是结构键：导出子系统自有 runtime 的线程数在 `start`
 时定型，运行中重建整个导出池意味着放弃在途批与队列状态——这笔风险不换，改完
 重启即可（`config_generation` 会告诉你进程当前跑的是文件的第几代）。
+
+`server.upgrade_sock` / `server.pid_file` / `server.grace_period_seconds`
+之所以是结构键：三者是进程级生命周期值——监听 FD 交接套接字、pid 文件、
+pingora 排空窗口都在启动时固定，运行中改动没有可衔接的语义。空字符串 =
+禁用（不写 pid 文件 / 不开升级套接字）；含义与用法见「零停机升级」。
 
 `trace.mode = "off"`（capture-off 直通档）仍然是 **bench 编译特性**
 （`--features bench-trace-mode`）下的能力：生产构建在配置校验时直接拒绝
@@ -268,11 +280,144 @@ curl -s http://127.0.0.1:6180/__atg/config | jq .
 ```
 
 `GET /__atg/config` 返回三块：`config`（path / sha256 / generation /
-loaded_at_ms / restart_required / reload_failures）、`effective`（18 键生效
-值，`api_key.salt == "***"`）、`structural`（四个结构键的**运行中**值——与文
+loaded_at_ms / restart_required / reload_failures）、`effective`（21 键生效
+值，`api_key.salt == "***"`）、`structural`（七个结构键的**运行中**值——与文
 件不一致即说明该键在等一次重启）。`/__atg/health` 同步携带
 `config_path` / `config_sha256` / `config_generation` /
 `config_restart_required` / `config_reload_failures`，供告警与巡检直接读。
+
+### 零停机升级（pingora upgrade 协议）
+
+升级 = 换二进制 + `systemctl reload atg`（无 systemd 时手动三步，见下）：
+后继正常启动并接收监听 FD 时，监听 socket 在交接过程中保持打开。
+
+**成功交接时的两条保证**：
+
+- **没有连接会被 refused**：监听 FD 经 `SCM_RIGHTS` 由旧实例继承给新实例，
+  监听 socket 从头到尾不关闭；
+- **grace period 内能完成的请求不会被中断**：旧实例停止 accept 后继续
+  服务在途请求，直到 `server.grace_period_seconds` 排空窗口结束。
+
+**原理（三步）**：
+
+1. 新实例先起：`gateway --upgrade --daemon --config /etc/atg/atg.toml`，
+   写入 `<pid_file>.pending`，在 `server.upgrade_sock` 上等待旧实例；
+2. 向旧实例发 `kill -QUIT <旧 pid>`；
+3. 旧实例发送监听 FD，新实例收到后将 `<pid_file>.pending` 改名为正式 pid 文件。
+   旧实例在 5 s 关闭窗后停止 accept，按 `server.grace_period_seconds` 排空在途请求
+   （+≤5 s 运行时收尾），再在有界超时内尽力通过 HTTP 发出 OTLP 导出尾批
+   （不可达或超时未发出的记录按 fail-open 丢弃并计数），成功交接时退出 0。
+
+**pid 文件**：`server.pid_file` 在升级交接期间始终指向持有监听 FD 的服务实例。
+普通启动直接写正式文件；`--upgrade` 候选在 `server.bootstrap()` 前只写
+`<pid_file>.pending`，在 bootstrap 返回（收到监听 FD）后才改名覆盖正式文件。
+systemd 在 reload 成功后会重读 `PIDFile`；候选提前占用正式文件会让 `MainPID`
+在 FD 交接前就被换掉。
+
+**守卫（孤立 SIGQUIT 不停机）**：旧实例只在找到活着（非僵尸）的后继 pid
+（优先查正式 pid 文件，再查 `<pid_file>.pending`）且 `server.upgrade_sock`
+存在时才响应 SIGQUIT。条件不满足时记日志并忽略，继续转发；
+等待候选就绪期间，SIGTERM/SIGINT 可抢占等待。
+
+**交接失败与恢复**：pingora 0.8.1 即使发送 FD 失败也会继续排空关停；
+这是上游行为，不修改 pingora 就无法中止。ATG 要求后继先启动
+（`ExecReload` 顺序），并用上述守卫确认有活着的后继和升级 socket，
+但这并不保证 FD 发送成功。若交接阶段结束后检测不到活着的后继，旧实例
+在有界导出收尾后以非零码退出，由 unit 的 `Restart=on-failure` 自动恢复。
+与 pingora 上游一样，「零停机」以正常启动后继并成功交接为前提。
+
+**已知限制**：tokio 的信号流只能在 pingora 的 Server 运行时下安装。
+进程启动最初几毫秒内，信号流安装前收到的 SIGQUIT 仍按 OS 默认行为处理；
+与原生 pingora 相同，本特性没有扩大该窗口。
+
+**systemd unit**（`deploy/systemd/atg.service`，完整内容）：
+
+```ini
+# agent-trace-gateway — systemd unit for zero-downtime upgrades (pingora upgrade protocol).
+# Binary: /usr/local/bin/gateway   Config: /etc/atg/atg.toml (server.pid_file=/run/atg/atg.pid,
+# server.upgrade_sock=/run/atg/upgrade.sock, server.grace_period_seconds=300).
+# Upgrade = `systemctl reload atg` (see README 零停机升级).
+[Unit]
+Description=agent-trace-gateway (transparent LLM trace tap)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+PIDFile=/run/atg/atg.pid
+# MAINPID= hand-over: after the fd transfer the retiring process hands the unit's
+# main pid to its successor, so the old process exiting never stops the unit.
+# systemd's service_exec_needs_notify_socket gives ExecReload control processes
+# $NOTIFY_SOCKET only with NotifyAccess=exec or all. Each successor needs it to
+# send MAINPID= when it later retires; exec always permits the retiring main pid
+# to notify.
+NotifyAccess=exec
+RuntimeDirectory=atg
+RuntimeDirectoryMode=0755
+User=atg
+Group=atg
+ExecStart=/usr/local/bin/gateway --daemon --config /etc/atg/atg.toml
+# Order matters: the successor starts FIRST and waits on the upgrade socket; a
+# successor that cannot start fails the reload before anything is signalled.
+ExecReload=/usr/local/bin/gateway config check /etc/atg/atg.toml
+ExecReload=/usr/local/bin/gateway --upgrade --daemon --config /etc/atg/atg.toml
+ExecReload=/usr/bin/kill -QUIT $MAINPID
+# Graceful stop = server.grace_period_seconds (+5 s runtime shutdown). Keep this
+# above grace + 35 s or in-flight requests are SIGKILLed instead of drained.
+TimeoutStopSec=340
+KillMode=control-group
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+```
+
+安装步骤：
+
+```bash
+useradd --system --home /nonexistent atg
+install -m 0755 target/release/gateway /usr/local/bin/gateway
+install -D -m 0644 atg.toml /etc/atg/atg.toml
+systemctl daemon-reload && systemctl enable --now atg
+```
+
+升级 = 替换 `/usr/local/bin/gateway` 二进制后 `systemctl reload atg`：
+`ExecReload` 先用 `config check` 校验新配置，再启动后继，最后才对旧主进程发
+QUIT。校验或启动命令返回失败时，不会执行发信号这一步。验证交接：
+前后各取一次 `curl -s 127.0.0.1:6180/__atg/health | jq .pid`，pid 应不同。
+
+**systemd 要点**（unit 中逐条对应）：
+
+- `Type=forking` + `PIDFile=`：pingora 上游范式——systemd 跟踪 pid 文件
+  里的主进程；
+- `NotifyAccess=exec`（不是 `main`）：只有 `exec` 或 `all` 会让 `ExecReload` 的
+  控制进程拿到 `$NOTIFY_SOCKET`，后继实例才能继承它，并在自己退役时发送
+  `MAINPID=`。用 `main` 时，只有第一次交接能发送 `MAINPID=`；后续只能靠
+  systemd 在 reload 完成时重读 `PIDFile`，与候选实例的 promote 时序存在竞争：
+  如果重读过早，`MainPID` 仍指向旧进程；旧进程退出时，systemd 会停止 unit，
+  `KillMode=control-group` 会杀掉新实例；
+- `TimeoutStopSec` 必须 ≥ `grace_period_seconds` + 35（unit 取 340 ≥
+  300 + 35 加余量）：否则 stop 时排空未完成就被 SIGKILL，在途请求被切断。
+
+**契约边界**：
+
+- 进程内状态（前缀拼接链、records）在新实例从零开始
+  （`tests/restart_stitch.rs` 钉住的语义不变）；
+- grace 期末仍开着的 WebSocket/长连接被切断，客户端重连；
+- 从 ≤0.4.1 升级到本版本这一次不可能零停机（旧版本没有 upgrade socket）；
+  后续升级在满足上述交接条件时可零停机；
+- 仅 Linux（`SCM_RIGHTS` FD 传递与 sd-notify 都是 Linux 机制）。
+
+**运维手册（无 systemd）**：顺序不能反——先记录旧实例的 pid，再启动后继，
+最后向旧实例发 QUIT：
+
+```bash
+old=$(cat /run/atg/atg.pid)                            # 记录当前服务实例的 pid
+gateway --upgrade --daemon --config /etc/atg/atg.toml  # 后继先起，在 upgrade_sock 上等待
+kill -QUIT "$old"                                      # 再交 FD；成功时旧实例排空后退出 0
+```
 
 ### 从 env 迁移
 
@@ -280,6 +425,13 @@ v0.3.13 部署升级到 v0.4.0：把 compose/systemd 里的 `ATG_*` 环境变量
 成一个完整 `atg.toml`（启动命令改 `--config`），删除全部 `ATG_*` env。旧 env
 即使残留也不会生效——升级的第一步永远是核对 `GET /__atg/config` 的
 `effective` 与文件一致。
+
+0.4.x `atg.toml` 升级到本版本（0.5 起）：完整文件契约新增三个必填结构键
+`server.upgrade_sock` / `server.pid_file` / `server.grace_period_seconds`
+（空字符串 = 禁用；完整示例见上「完整示例」）。旧文件补齐这三个键之前，
+`gateway config check` 与启动都会因缺键 exit 2。另注意：从 ≤0.4.1 升级
+这一次不走零停机（旧版本没有 upgrade socket），停旧起新即可；之后每次
+升级都可以零停机（见上「零停机升级」）。
 
 ## 设计边界（刻意不做）
 

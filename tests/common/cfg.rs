@@ -2,7 +2,7 @@
 //! configuration surface, so tests build a complete `atg.toml` from the base
 //! template (v0.3.13 production defaults), apply dotted-key overrides
 //! textually, write it to a unique temp file and go through the real
-//! `config::load` → `ConfigStore::new` → `gateway_app::run(store)` chain.
+//! `config::load` → `ConfigStore::new` → `gateway_app::run(store, RunOptions::default())` chain.
 //! No `ATG_*` environment variables anywhere (the one positive test that
 //! sets them lives in tests/legacy_env_ignored.rs).
 //!
@@ -21,7 +21,7 @@ use agent_trace_gateway::config_store::ConfigStore;
 /// The base template: the v0.3.13 production defaults (the canary instance's
 /// measured baseline; see /tmp/atg-dispatch/atg-toml-draft/atg-canary.toml),
 /// with `{LISTEN}` / `{UPSTREAM}` placeholders substituted by [`base`].
-/// Exactly the 18 keys of the v0.4.0 schema — no defaults exist outside the
+/// Exactly the 21 keys of the current schema — no defaults exist outside the
 /// file, so this IS the fixture.
 const BASE_TEMPLATE: &str = r#"# agent-trace-gateway test fixture config (complete file; full-file contract)
 version = 1
@@ -32,6 +32,9 @@ upstream = "{UPSTREAM}"
 sni = ""
 worker_threads = 1
 max_ws_frame_payload = 0
+upgrade_sock = ""
+pid_file = ""
+grace_period_seconds = 300
 
 [trace]
 tag = "line:atg"
@@ -139,10 +142,10 @@ pub fn write_file(tag: &str, text: &str) -> PathBuf {
     path
 }
 
-/// Write → `config::load` → `ConfigStore::new`, spawn `run(store)` on a
-/// dedicated thread (pingora's `run_forever` blocks it for the process
-/// lifetime), return the store. The caller waits for the listen port and
-/// keeps the returned Arc when it plans to `reload()`: the file lives at
+/// Write → `config::load` → `ConfigStore::new`, spawn
+/// `run(store, RunOptions::default())` on a dedicated thread, and return the
+/// store. The caller waits for the listen port and keeps the returned Arc
+/// when it plans to `reload()`: the file lives at
 /// `store.snapshot().path`, rewritten IN PLACE via [`overwrite`].
 pub fn spawn_gateway(tag: &str, text: &str) -> std::sync::Arc<ConfigStore> {
     let path = write_file(tag, text);
@@ -152,7 +155,12 @@ pub fn spawn_gateway(tag: &str, text: &str) -> std::sync::Arc<ConfigStore> {
     let runner = store.clone();
     std::thread::Builder::new()
         .name(format!("atg-test-gw-{tag}"))
-        .spawn(move || agent_trace_gateway::gateway_app::run(runner))
+        .spawn(move || {
+            let _ = agent_trace_gateway::gateway_app::run(
+                runner,
+                agent_trace_gateway::gateway_app::RunOptions::default(),
+            );
+        })
         .expect("spawn gateway thread");
     store
 }

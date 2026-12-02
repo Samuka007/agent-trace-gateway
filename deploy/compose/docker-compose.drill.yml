@@ -26,6 +26,9 @@ services:
         sni = ""
         worker_threads = 1
         max_ws_frame_payload = 0
+        upgrade_sock = ""                # 空 = 升级禁用（演练不做零停机交接）
+        pid_file = ""                    # 空 = 不写 pid 文件
+        grace_period_seconds = 300       # pingora 优雅排空窗口（结构键）
         [trace]
         tag = "line:atg-drill"
         mode = "full"
