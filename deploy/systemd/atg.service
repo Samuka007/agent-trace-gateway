@@ -1,0 +1,39 @@
+# agent-trace-gateway — systemd unit for zero-downtime upgrades (pingora upgrade protocol).
+# Binary: /usr/local/bin/gateway   Config: /etc/atg/atg.toml (server.pid_file=/run/atg/atg.pid,
+# server.upgrade_sock=/run/atg/upgrade.sock, server.grace_period_seconds=300).
+# Upgrade = `systemctl reload atg` (see README 零停机升级).
+[Unit]
+Description=agent-trace-gateway (transparent LLM trace tap)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+PIDFile=/run/atg/atg.pid
+# MAINPID= hand-over: after the fd transfer the retiring process hands the unit's
+# main pid to its successor, so the old process exiting never stops the unit.
+# systemd's service_exec_needs_notify_socket gives ExecReload control processes
+# $NOTIFY_SOCKET only with NotifyAccess=exec or all. Each successor needs it to
+# send MAINPID= when it later retires; exec always permits the retiring main pid
+# to notify.
+NotifyAccess=exec
+RuntimeDirectory=atg
+RuntimeDirectoryMode=0755
+User=atg
+Group=atg
+ExecStart=/usr/local/bin/gateway --daemon --config /etc/atg/atg.toml
+# Order matters: the successor starts FIRST and waits on the upgrade socket; a
+# successor that cannot start fails the reload before anything is signalled.
+ExecReload=/usr/local/bin/gateway config check /etc/atg/atg.toml
+ExecReload=/usr/local/bin/gateway --upgrade --daemon --config /etc/atg/atg.toml
+ExecReload=/usr/bin/kill -QUIT $MAINPID
+# Graceful stop = server.grace_period_seconds (+5 s runtime shutdown). Keep this
+# above grace + 35 s or in-flight requests are SIGKILLed instead of drained.
+TimeoutStopSec=340
+KillMode=control-group
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

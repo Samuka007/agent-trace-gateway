@@ -7,7 +7,14 @@
 //! `agent-trace-gateway: config error: <detail> (file: <path>)`
 //!
 //! Forms:
-//! - `gateway --config <path>` — run the gateway
+//! - `gateway [-u|--upgrade] [-d|--daemon] --config <path>` — run the gateway
+//!   (flags in any order). `--upgrade` takes over the listener from a running
+//!   instance through the pingora upgrade protocol. `--daemon` forks into the
+//!   background before any thread exists, keeps stdio attached, and leaves
+//!   writing the PID to `server.pid_file` to the library. `--daemon` requires
+//!   a non-empty `server.pid_file`; `--upgrade` requires both
+//!   `server.upgrade_sock` and `server.pid_file` to be non-empty. Violations
+//!   print one stderr line and exit 2.
 //! - `gateway config check <path>` — validate the file offline (pre-flight
 //!   for deploys): prints path + sha256 + the effective values (salt
 //!   redacted) as JSON, exit 0; any config error exits 2 with the standard
@@ -16,9 +23,9 @@
 //!   fingerprint of an API key with EXACTLY the runtime code path (same
 //!   config salt — paste the 16 hex chars into a Langfuse client_key_fp
 //!   filter to correlate keys without ever exposing them)
-fn main() {
+fn main() -> std::process::ExitCode {
     const USAGE: &str = concat!(
-        "usage: agent-trace-gateway --config <path>\n",
+        "usage: gateway [-u|--upgrade] [-d|--daemon] --config <path> — run the gateway\n",
         "       agent-trace-gateway config check <path>\n",
         "       agent-trace-gateway key-fp --config <path> <api-key>"
     );
@@ -47,7 +54,7 @@ fn main() {
                 std::process::exit(2);
             }
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
     if args.get(1).map(String::as_str) == Some("key-fp") {
         // key-fp --config <path> <api-key>
@@ -63,18 +70,71 @@ fn main() {
             "{}",
             agent_trace_gateway::gateway_app::api_key_fp(key, loaded.config.api_key.salt())
         );
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
-    // --config <path> (serve)
-    if args.get(1).map(String::as_str) != Some("--config") || args.len() != 3 {
+    let mut args = args.iter().map(String::as_str).skip(1);
+    let mut path = None;
+    let mut upgrade = false;
+    let mut daemon = false;
+    while let Some(flag) = args.next() {
+        match flag {
+            "--config" => path = args.next(),
+            "-u" | "--upgrade" => upgrade = true,
+            "-d" | "--daemon" => daemon = true,
+            _ => {
+                eprintln!("{USAGE}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let Some(path) = path else {
         eprintln!("{USAGE}");
         std::process::exit(2);
-    }
-    let path = std::path::PathBuf::from(arg(&args, 2, USAGE));
+    };
+    // Daemonization changes the working directory (the daemonize crate
+    // defaults to /tmp), so a relative --config would break the in-place
+    // SIGHUP reload after the fork. `std::path::absolute` normalizes without
+    // resolving symlinks operators may swap (do NOT canonicalize).
+    let path = match std::path::absolute(path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("agent-trace-gateway: config path: {e}");
+            std::process::exit(2);
+        }
+    };
     let loaded = agent_trace_gateway::config::load(&path).unwrap_or_else(|err| config_fatal(&err));
-    agent_trace_gateway::gateway_app::run(agent_trace_gateway::config_store::ConfigStore::new(
-        loaded,
-    ));
+    let server = &loaded.config.server;
+    if daemon && server.pid_file.is_empty() {
+        eprintln!("agent-trace-gateway: --daemon requires server.pid_file in the config");
+        std::process::exit(2);
+    }
+    if upgrade && (server.upgrade_sock.is_empty() || server.pid_file.is_empty()) {
+        eprintln!(
+            "agent-trace-gateway: --upgrade requires server.upgrade_sock and server.pid_file in the config"
+        );
+        std::process::exit(2);
+    }
+
+    if daemon {
+        // Fork here, before any thread or runtime starts: the exporter thread
+        // and SIGHUP service would not survive a fork inside the library.
+        // The library writes the PID file for both foreground and daemon runs.
+        if let Err(e) = daemonize::Daemonize::new()
+            .umask(0o007)
+            .stdout(daemonize::Stdio::keep())
+            .stderr(daemonize::Stdio::keep())
+            .start()
+        {
+            eprintln!("agent-trace-gateway: daemonize failed: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    let store = agent_trace_gateway::config_store::ConfigStore::new(loaded);
+    agent_trace_gateway::gateway_app::run(
+        store,
+        agent_trace_gateway::gateway_app::RunOptions { upgrade },
+    )
 }
 
 /// Checked argv access (the panic-hardening gate forbids indexing in bins):

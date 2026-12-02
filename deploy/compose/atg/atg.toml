@@ -1,4 +1,4 @@
-# agent-trace-gateway 配置文件示例（完整文件契约：18 键缺一不可，未知键拒绝）。
+# agent-trace-gateway 配置文件示例（完整文件契约：21 键缺一不可，未知键拒绝）。
 # 挂载方式：docker-compose.yml 把本目录（deploy/compose/atg/）挂到容器
 # /etc/atg/ —— 目录挂载而非单文件挂载：单文件 bind mount 下用 mv 替换文件
 # 会换 inode，容器内看到的仍是旧内容（配置热重载的经典陷阱）。
@@ -15,6 +15,11 @@ upstream = "http://sub2api:8080"
 sni = ""
 worker_threads = 1
 max_ws_frame_payload = 0
+# compose（单容器）无法做零停机升级 —— 此处留空（空 = 关闭升级/pid 文件）；
+# systemd 部署填 /run/atg/upgrade.sock 与 /run/atg/atg.pid（见 README「配置」章）。
+upgrade_sock = ""
+pid_file = ""
+grace_period_seconds = 300
 
 [trace]
 tag = "line:atg"

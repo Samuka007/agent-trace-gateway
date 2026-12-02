@@ -1,6 +1,8 @@
 # agent-trace-gateway 部署（阶段 1 双跑形态）
 # Caddy 模型路由指向网关；网关上游指向 sub2api 容器。
 # 回滚：Caddy 路由切回直指 sub2api，本网关可 stop 不影响业务。
+# 注意：compose 的 restart/stop 有连接被拒窗口，不是零停机——零停机升级用
+# systemd unit（deploy/systemd/atg.service），见 README「零停机升级」。
 # 配置：./atg/ 以只读目录卷挂载为 /etc/atg/（v0.4.0 起配置文件是唯一配置面，
 # ATG_* 环境变量已退役）；目录挂载而非单文件挂载，改配置永远落到同一路径。
 # 热键改动后 `docker kill -s HUP <container>` 即生效。
@@ -10,6 +12,8 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
+    # graceful stop = server.grace_period_seconds + 5 s; Docker's 10 s default SIGKILLs in-flight streams
+    stop_grace_period: 330s
     command: ["/usr/local/bin/gateway", "--config", "/etc/atg/atg.toml"]
     volumes:
       - ./atg:/etc/atg:ro

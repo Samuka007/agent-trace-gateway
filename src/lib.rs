@@ -3,6 +3,7 @@ pub mod config;
 pub mod config_store;
 pub mod engine;
 pub mod metrics;
+pub mod process;
 pub mod trace;
 
 pub mod gateway_app {
@@ -12,8 +13,11 @@ pub mod gateway_app {
     use pingora::http::ResponseHeader;
     use pingora::prelude::*;
     use pingora::proxy::{http_proxy, FailToProxy, ProxyHttp, Session};
+    use pingora::server::configuration::ServerConf;
+    use pingora::server::{ExecutionPhase, RunArgs, ShutdownSignal, ShutdownSignalWatch};
     use pingora::upstreams::peer::HttpPeer;
     use std::net::ToSocketAddrs;
+    use std::process::ExitCode;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -140,6 +144,13 @@ pub mod gateway_app {
         /// Effective pingora worker-thread count at startup (self-attestation
         /// for health/metrics; see run()).
         pub worker_threads: usize,
+        /// Zero-downtime upgrade contract (structural, pinned at startup —
+        /// the structural self-attestation for /__atg/config): the upgrade
+        /// socket and pid file paths ("" = disabled) and the graceful drain
+        /// window pingora applies after the fd transfer / on SIGTERM.
+        pub upgrade_sock: String,
+        pub pid_file: String,
+        pub grace_period_seconds: u64,
         /// Observability gauges (v0.3.12, ATG issue #2). `inflight` counts the
         /// requests inside the gateway — pingora's per-request `new_ctx` and
         /// `logging` hooks are the guaranteed brackets. `awaiting_upstream`
@@ -1257,6 +1268,7 @@ pub mod gateway_app {
                     // or incident record names the binary, the build variant
                     // and the effective capture mode it ran against.
                     "version": env!("CARGO_PKG_VERSION"),
+                    "pid": std::process::id(),
                     "variant": variant_label(),
                     "trace_mode": trace_mode_label(self.trace_off),
                     "exported": exported,
@@ -1351,6 +1363,9 @@ pub mod gateway_app {
                     "structural": {
                         "server.listen": self.listen,
                         "server.worker_threads": self.worker_threads,
+                        "server.upgrade_sock": self.upgrade_sock,
+                        "server.pid_file": self.pid_file,
+                        "server.grace_period_seconds": self.grace_period_seconds,
                         "export.workers": self.exporter.workers(),
                         "trace.mode": trace_mode_label(self.trace_off),
                     }
@@ -2013,12 +2028,208 @@ pub mod gateway_app {
         }
     }
 
-    /// Start the gateway from a loaded config store. Blocks (pingora's
-    /// `run_forever`). Structural values (listen, worker threads, capture
-    /// mode, export workers) are pinned here; every hot value is read per
-    /// request from the store's snapshot, and SIGHUP (the
-    /// `config-reload` background service) re-reads the file in place.
-    pub fn run(store: Arc<crate::config_store::ConfigStore>) {
+    /// CLI surface for [`run`]: `upgrade` makes this instance the successor
+    /// in the pingora zero-downtime upgrade protocol — bootstrap receives
+    /// the listener fds from the running instance over
+    /// `server.upgrade_sock` instead of binding them itself.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct RunOptions {
+        pub upgrade: bool,
+    }
+
+    /// The shutdown gate (zero-downtime upgrade): SIGQUIT alone must never
+    /// take the listener down — forwarding is sacred. It is honoured only
+    /// when a live successor has published its pid in `server.pid_file` or
+    /// its `.pending` counterpart and the upgrade socket exists (the
+    /// successor creates it during bootstrap); otherwise the signal is
+    /// logged and serving continues.
+    /// Signal-listener install failure degrades to `GracefulTerminate`
+    /// (NOT a fast exit): a blind process must still drain.
+    struct UpgradeAwareSignalWatch {
+        pid_file: Option<std::path::PathBuf>,
+        upgrade_sock: std::path::PathBuf,
+        self_pid: u32,
+    }
+
+    impl UpgradeAwareSignalWatch {
+        async fn wait_for_candidate(&self, pid_file: &std::path::Path) -> Option<u32> {
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(pid) = crate::process::candidate_pid(pid_file, self.self_pid)
+                    .filter(|_| self.upgrade_sock.exists())
+                {
+                    return Some(pid);
+                }
+                if start.elapsed() >= Duration::from_secs(8) {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    fn signal_install_failure(e: std::io::Error) -> ShutdownSignal {
+        eprintln!("ATG: signal listeners unavailable — draining gracefully: {e}");
+        ShutdownSignal::GracefulTerminate
+    }
+
+    #[async_trait]
+    impl ShutdownSignalWatch for UpgradeAwareSignalWatch {
+        async fn recv(&self) -> ShutdownSignal {
+            use tokio::signal::unix::{signal, SignalKind};
+            // Tokio installs these on the polling runtime. Before this
+            // point SIGQUIT has its OS default action, as in stock pingora.
+            let mut quit = match signal(SignalKind::quit()) {
+                Ok(s) => s,
+                Err(e) => return signal_install_failure(e),
+            };
+            let mut term = match signal(SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(e) => return signal_install_failure(e),
+            };
+            let mut int = match signal(SignalKind::interrupt()) {
+                Ok(s) => s,
+                Err(e) => return signal_install_failure(e),
+            };
+            loop {
+                tokio::select! {
+                    _ = quit.recv() => {
+                        // A blind SIGQUIT is exactly the dangerous direction
+                        // (a restart script firing before the successor is
+                        // up). Gate on successor evidence with a bounded
+                        // poll — 50 ms steps over 8 s — so the successor's
+                        // pid write → bootstrap race resolves, while
+                        // SIGTERM/SIGINT stay immediately effective.
+                        let Some(pid_file) = &self.pid_file else {
+                            eprintln!(
+                                "ATG: SIGQUIT ignored — no server.pid_file configured; still serving"
+                            );
+                            continue;
+                        };
+                        let successor = tokio::select! {
+                            biased;
+                            _ = term.recv() => return ShutdownSignal::GracefulTerminate,
+                            _ = int.recv() => return ShutdownSignal::FastShutdown,
+                            successor = self.wait_for_candidate(pid_file) => successor,
+                        };
+                        match successor {
+                            Some(pid) => {
+                                eprintln!(
+                                    "ATG: SIGQUIT — live successor pid={pid}; transferring the listener and draining"
+                                );
+                                return ShutdownSignal::GracefulUpgrade;
+                            }
+                            None => {
+                                eprintln!(
+                                    "ATG: SIGQUIT ignored — no live successor wrote {pid_file:?}; still serving"
+                                );
+                            }
+                        }
+                    }
+                    _ = term.recv() => return ShutdownSignal::GracefulTerminate,
+                    _ = int.recv() => return ShutdownSignal::FastShutdown,
+                }
+            }
+        }
+    }
+
+    /// The execution-phase reader: flips `graceful` when the server enters
+    /// a draining phase and performs the systemd MAINPID hand-over once
+    /// the fd transfer went out (the successor takes over the unit's
+    /// main-pid tracking). Lives on a dedicated std thread —
+    /// `blocking_recv` panics inside a tokio runtime.
+    struct LifecycleWatch {
+        graceful: std::sync::atomic::AtomicBool,
+        upgrade_failed: std::sync::atomic::AtomicBool,
+        pid_file: Option<std::path::PathBuf>,
+        upgrade_sock: std::path::PathBuf,
+        self_pid: u32,
+    }
+
+    impl LifecycleWatch {
+        fn spawn(
+            server: &Server,
+            pid_file: Option<std::path::PathBuf>,
+            upgrade_sock: std::path::PathBuf,
+        ) -> (Arc<Self>, Option<std::thread::JoinHandle<()>>) {
+            let watch = Arc::new(Self {
+                graceful: std::sync::atomic::AtomicBool::new(false),
+                upgrade_failed: std::sync::atomic::AtomicBool::new(false),
+                pid_file,
+                upgrade_sock,
+                self_pid: std::process::id(),
+            });
+            let thread_watch = Arc::clone(&watch);
+            let mut phases = server.watch_execution_phase();
+            let spawned = std::thread::Builder::new()
+                .name("atg-lifecycle".to_string())
+                .spawn(move || loop {
+                    match phases.blocking_recv() {
+                        Ok(ExecutionPhase::GracefulTerminate)
+                        | Ok(ExecutionPhase::GracefulUpgradeTransferringFds) => {
+                            thread_watch
+                                .graceful
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Ok(ExecutionPhase::GracefulUpgradeCloseTimeout) => {
+                            // The 5 s close window just started: give the
+                            // successor time to bootstrap and promote its
+                            // pid, then re-check WITHOUT requiring the
+                            // socket to still exist (pingora unlinks it
+                            // after the transfer).
+                            std::thread::sleep(Duration::from_secs(1));
+                            let successor = thread_watch
+                                .pid_file
+                                .as_deref()
+                                .and_then(|path| {
+                                    crate::process::candidate_pid(path, thread_watch.self_pid)
+                                });
+                            match successor {
+                                Some(pid) => {
+                                    let notified = crate::process::hand_over_main_pid(pid);
+                                    eprintln!(
+                                        "ATG: listener handed over — systemd main pid → {pid} (notified={notified})"
+                                    );
+                                }
+                                None => {
+                                    thread_watch
+                                        .upgrade_failed
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    eprintln!(
+                                        "ATG: upgrade fd transfer failed — no live successor; exiting non-zero so systemd restarts the unit (upgrade_sock={})",
+                                        thread_watch.upgrade_sock.display()
+                                    );
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        // A slow consumer only missed phases; keep watching.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                });
+            if spawned.is_err() {
+                // Observation is fail-open: without the watcher the graceful
+                // flag stays false (no tail flush) and the MAINPID hand-over
+                // never happens, but forwarding is unaffected.
+                eprintln!("ATG: lifecycle watcher thread unavailable — systemd hand-over disabled");
+            }
+            (watch, spawned.ok())
+        }
+    }
+
+    /// Start the gateway from a loaded config store and return the process
+    /// exit code. On SIGTERM or after a pingora zero-downtime upgrade, this
+    /// instance drains for `server.grace_period_seconds` and flushes the
+    /// exporter tail before exiting. Returns `ExitCode::FAILURE` only for
+    /// a detected failed handover.
+    /// Structural values (listen, worker threads, capture mode, export
+    /// workers, and the upgrade contract keys `server.upgrade_sock`,
+    /// `server.pid_file`, `server.grace_period_seconds`) are pinned here;
+    /// every hot value is read per request from the store's snapshot, and
+    /// SIGHUP (the `config-reload` background service) re-reads the file
+    /// in place.
+    pub fn run(store: Arc<crate::config_store::ConfigStore>, opts: RunOptions) -> ExitCode {
         let snap = store.snapshot();
         let cfg = &snap.cfg;
         let listen = cfg.server.listen.clone();
@@ -2033,6 +2244,14 @@ pub mod gateway_app {
         // "full"; bench builds may run "off" (near-pure forward, records
         // degrade to shells).
         let trace_off = cfg.trace.mode == "off";
+        // Zero-downtime upgrade contract (structural): socket + pid file
+        // paths ("" = disabled) and the drain window pingora applies after
+        // the fd transfer / on SIGTERM (was pingora's hidden 300 s default,
+        // now an explicit config key).
+        let upgrade_sock = cfg.server.upgrade_sock.clone();
+        let grace_period_seconds = cfg.server.grace_period_seconds;
+        let pid_file_path = (!cfg.server.pid_file.is_empty())
+            .then(|| std::path::PathBuf::from(&cfg.server.pid_file));
         let http = match reqwest::Client::builder()
             // BLOCK-B (RustGate §H): ambient HTTPS_PROXY/HTTP_PROXY env vars
             // would otherwise silently hijack the LLM data path — same
@@ -2049,46 +2268,90 @@ pub mod gateway_app {
                 std::process::exit(2);
             }
         };
-        // PANIC-AUDIT v0.3.8: process startup — a pingora bootstrap failure
-        // is fatal by design and must abort the process (class ii).
-        #[allow(clippy::unwrap_used)]
-        let mut server = Server::new(Some(Opt::default())).unwrap();
-        // pingora's ServerConf default is threads: 1 — the whole proxy
-        // (accept plus every stream's duplex pumps) runs on one core. The
-        // v0.3.11 hot-fix force-set 8; the thread count is now the
-        // structural config key server.worker_threads (ATG#1 Specification
-        // 5: the multi-worker shape is an explicit opt-in).
-        let worker_threads = match Arc::get_mut(&mut server.configuration) {
-            Some(conf) => {
-                conf.threads = worker_threads;
-                worker_threads
+        // systemd re-reads PIDFile after a successful reload. Publish
+        // candidate evidence before bootstrap for the retiree's SIGQUIT
+        // gate without taking over PIDFile before we own the listener.
+        let mut pid_owner = pid_file_path.as_deref().map(|path| {
+            let pending;
+            let path = if opts.upgrade {
+                pending = crate::process::pending_path(path);
+                pending.as_path()
+            } else {
+                path
+            };
+            match crate::process::PidFile::write(path) {
+                Ok(file) => file,
+                Err(e) => {
+                    eprintln!(
+                        "agent-trace-gateway: pid file write failed: {e} ({})",
+                        path.display()
+                    );
+                    std::process::exit(2);
+                }
             }
-            None => {
-                eprintln!(
-                    "ATG: could not override worker threads — configuration shared; running single-threaded"
-                );
-                // pingora's ServerConf default is threads: 1 — report the
-                // configuration that actually runs.
-                1
-            }
+        });
+        // Build the server from the pinned values directly: pingora's
+        // ServerConf default would single-thread the whole proxy (accept
+        // plus every stream's duplex pumps on one core) — worker_threads is
+        // the structural config key server.worker_threads (ATG#1
+        // Specification 5: the multi-worker shape is an explicit opt-in).
+        // The binary forks (if at all) BEFORE run() — daemon stays off so
+        // pingora never forks away the exporter thread. upgrade_sock +
+        // grace_period_seconds carry the zero-downtime upgrade contract.
+        let conf = ServerConf {
+            threads: worker_threads,
+            upgrade_sock: upgrade_sock.clone(),
+            grace_period_seconds: Some(grace_period_seconds),
+            ..ServerConf::default()
         };
+        let opt = Opt {
+            upgrade: opts.upgrade,
+            daemon: false,
+            nocapture: false,
+            test: false,
+            conf: None,
+        };
+        let mut server = Server::new_with_opt_and_conf(Some(opt), conf);
         // Self-attestation line (v0.3.12, ATG issues #2/#3, extended by the
         // v0.4.0 config contract): one line at startup that names the binary
         // (version), the build variant, the EFFECTIVE capture mode, the
         // runtime shape and the loaded FILE with its digest and generation —
         // a deployment proves its configuration from logs alone.
         eprintln!(
-            "ATG: version={} variant={} trace_mode={} worker_threads={} config={} sha256={} generation={} upstream={}",
+            "ATG: version={} variant={} trace_mode={} worker_threads={} pid={} upgrade={} config={} sha256={} generation={} upstream={}",
             env!("CARGO_PKG_VERSION"),
             variant_label(),
             trace_mode_label(trace_off),
             worker_threads,
+            std::process::id(),
+            opts.upgrade,
             snap.path.display(),
             hex::encode(snap.sha256),
             snap.generation,
             cfg.server.upstream
         );
         server.bootstrap();
+        if let (true, Some(path), Some(pending)) =
+            (opts.upgrade, pid_file_path.as_deref(), pid_owner.as_ref())
+        {
+            match pending.promote_to(path) {
+                Ok(promoted) => pid_owner = Some(promoted),
+                // The retiree can still hand over MAINPID via the pending file.
+                Err(e) => eprintln!(
+                    "ATG: pid file promotion failed: {e} ({}); retaining pending pid file",
+                    path.display()
+                ),
+            }
+        }
+        // The lifecycle watcher exists only in the serving process: spawned
+        // AFTER bootstrap (the upgrade fd receive has finished by then), it
+        // reads pingora's phase feed for the graceful flag and the systemd
+        // MAINPID hand-over.
+        let (lifecycle, lifecycle_thread) = LifecycleWatch::spawn(
+            &server,
+            pid_file_path.clone(),
+            std::path::PathBuf::from(&upgrade_sock),
+        );
         let trace_store = TraceStore::with_caps(
             cfg.store.max_records.min(usize::MAX as u64) as usize,
             cfg.store.max_bytes.min(usize::MAX as u64) as usize,
@@ -2111,6 +2374,10 @@ pub mod gateway_app {
             stitcher: stitcher.clone(),
             exporter: exporter.clone(),
         };
+        // The exporter handle outlives `server.run` — the tail flush after
+        // a draining shutdown needs its own clone (the Gateway owns the
+        // original).
+        let shutdown_exporter = exporter.clone();
         let gateway = Gateway {
             config_store: store.clone(),
             trace_off,
@@ -2124,6 +2391,9 @@ pub mod gateway_app {
             turns_with_harness: std::sync::atomic::AtomicU64::new(0),
             hdr_evidence_dropped: std::sync::atomic::AtomicU64::new(0),
             worker_threads,
+            upgrade_sock: upgrade_sock.clone(),
+            pid_file: cfg.server.pid_file.clone(),
+            grace_period_seconds,
             inflight: std::sync::atomic::AtomicU64::new(0),
             inflight_high_water: std::sync::atomic::AtomicU64::new(0),
             awaiting_upstream: std::sync::atomic::AtomicU64::new(0),
@@ -2161,7 +2431,46 @@ pub mod gateway_app {
         );
         svc.add_tcp(&listen);
         server.add_service(svc);
-        server.run_forever();
+        // `run` (not `run_forever`) RETURNS after the shutdown completes —
+        // the upgrade-aware gate decides whether SIGQUIT starts an upgrade
+        // or is ignored; SIGTERM drains, SIGINT fast-exits.
+        server.run(RunArgs {
+            shutdown_signal: Box::new(UpgradeAwareSignalWatch {
+                pid_file: pid_file_path,
+                upgrade_sock: std::path::PathBuf::from(&upgrade_sock),
+                self_pid: std::process::id(),
+            }),
+        });
+        // run consumes the server and closes its phase feed. Let the watcher
+        // finish reading it before deciding whether to flush and how to exit.
+        if let Some(thread) = lifecycle_thread {
+            let _ = thread.join();
+        }
+        // A draining exit (SIGTERM or upgrade) still flushes the exporter
+        // tail: forwarding is over, observation must not be cut short.
+        if lifecycle
+            .graceful
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let ok = shutdown_exporter.shutdown(Duration::from_secs(5));
+            eprintln!(
+                "ATG: export tail flush on shutdown: {}",
+                if ok { "complete" } else { "timed out" }
+            );
+        }
+        // Never unlink a successor's evidence: remove_if_ours re-checks the
+        // pid ownership under the directory lock.
+        if let Some(pf) = pid_owner.as_ref() {
+            pf.remove_if_ours();
+        }
+        if lifecycle
+            .upgrade_failed
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
     }
 
     /// Header-evidence boundary pins (issue #32): the cap counts CHARS and

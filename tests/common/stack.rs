@@ -6,7 +6,8 @@
 //! in place and call `store.reload()`.
 //!
 //! Tests that need their own instance (reload tests, drain_switch.rs, …)
-//! spawn their own `run(store)` on unique ports via `common::cfg` instead.
+//! spawn their own `run(store, RunOptions::default())` on unique ports via
+//! `common::cfg` instead.
 #![allow(dead_code)]
 
 use std::path::PathBuf;
@@ -95,7 +96,10 @@ pub async fn start_stack(overrides: &[(&str, String)]) {
                 }
             });
             stack_runtime().spawn_blocking(move || {
-                agent_trace_gateway::gateway_app::run(store);
+                let _ = agent_trace_gateway::gateway_app::run(
+                    store,
+                    agent_trace_gateway::gateway_app::RunOptions::default(),
+                );
             });
         }
         !up

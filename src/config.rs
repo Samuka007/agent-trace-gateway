@@ -41,6 +41,12 @@ pub struct Server {
     pub sni: String,
     pub worker_threads: u32,
     pub max_ws_frame_payload: u64,
+    /// Absolute upgrade socket path (at most 107 bytes); empty disables upgrades.
+    pub upgrade_sock: String,
+    /// Absolute PID file path; empty disables writing a PID file.
+    pub pid_file: String,
+    /// Pingora's graceful drain window (0..=86400 seconds; previously a hidden 300 s default).
+    pub grace_period_seconds: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -317,6 +323,27 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
         || format!("must be >= 1 (found {})", cfg.server.worker_threads),
     )?;
     // server.max_ws_frame_payload: u64 >= 0 — any value valid (0 = unlimited).
+    let upgrade_sock = &cfg.server.upgrade_sock;
+    invalid(
+        upgrade_sock.is_empty() || (upgrade_sock.starts_with('/') && upgrade_sock.len() <= 107),
+        "server.upgrade_sock",
+        || "must be empty or an absolute path of at most 107 bytes (AF_UNIX limit)".to_string(),
+    )?;
+    invalid(
+        cfg.server.pid_file.is_empty() || cfg.server.pid_file.starts_with('/'),
+        "server.pid_file",
+        || "must be empty or an absolute path".to_string(),
+    )?;
+    invalid(
+        cfg.server.grace_period_seconds <= 86400,
+        "server.grace_period_seconds",
+        || {
+            format!(
+                "must be <= 86400 (found {})",
+                cfg.server.grace_period_seconds
+            )
+        },
+    )?;
     invalid(!cfg.trace.tag.trim().is_empty(), "trace.tag", || {
         "must be non-empty after trimming".to_string()
     })?;
@@ -496,7 +523,7 @@ pub fn parse_upstream(upstream: &str) -> (String, String, u16, String) {
 }
 
 /// The redacted JSON view of the config (the `/__atg/config` `effective`
-/// object): the 18 current effective values with `api_key.salt` as `***`.
+/// object): the 21 current effective values with `api_key.salt` as `***`.
 pub fn redacted_json(cfg: &Config) -> serde_json::Value {
     // The derived Serialize of every section is field-faithful; ApiKey's
     // manual Serialize carries the redaction.
@@ -505,8 +532,8 @@ pub fn redacted_json(cfg: &Config) -> serde_json::Value {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    //! A complete, valid minimal file — the fixture every config test and
-    //! (later) the integration harness start from.
+    //! A complete, valid minimal file with all 21 keys — the fixture
+    //! every config test and the integration harness start from.
     use super::Config;
 
     pub const MINIMAL_TOML: &str = r#"
@@ -517,6 +544,9 @@ upstream = "127.0.0.1:17000"
 sni = ""
 worker_threads = 1
 max_ws_frame_payload = 0
+upgrade_sock = ""
+pid_file = ""
+grace_period_seconds = 300
 [trace]
 tag = "line:atg"
 mode = "full"
@@ -577,6 +607,9 @@ mod tests {
             "server.sni",
             "server.worker_threads",
             "server.max_ws_frame_payload",
+            "server.upgrade_sock",
+            "server.pid_file",
+            "server.grace_period_seconds",
             "trace.tag",
             "trace.mode",
             "drain.on_cancel",
@@ -653,6 +686,12 @@ mod tests {
             ("upstream = \"\"", "server.upstream"),
             ("upstream = \":\"", "server.upstream"),
             ("worker_threads = 0", "server.worker_threads"),
+            ("upgrade_sock = \"run/x.sock\"", "server.upgrade_sock"),
+            ("pid_file = \"run/x.pid\"", "server.pid_file"),
+            (
+                "grace_period_seconds = 86401",
+                "server.grace_period_seconds",
+            ),
             ("tag = \"   \"", "trace.tag"),
             ("mode = \"off\"", "trace.mode"),
             ("timeout_secs = 0", "drain.timeout_secs"),
@@ -705,6 +744,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn upgrade_sock_length_is_limited_in_bytes() {
+        let path = format!("/{}", "é".repeat(53));
+        let text = test_support::MINIMAL_TOML.replacen(
+            "upgrade_sock = \"\"",
+            &format!("upgrade_sock = \"{path}\""),
+            1,
+        );
+        parse(&text).expect("107-byte absolute path must pass");
+
+        let text = test_support::MINIMAL_TOML.replacen(
+            "upgrade_sock = \"\"",
+            &format!("upgrade_sock = \"{path}x\""),
+            1,
+        );
+        let err = parse_fail(&text);
+        assert!(err.contains("server.upgrade_sock"), "{err}");
+    }
+
     /// Accepted corner values: empty optional keys, boundary minimums.
     #[test]
     fn accepted_values_pass() {
@@ -717,6 +775,7 @@ mod tests {
             .lines()
             .map(|l| match l.trim_start() {
                 "worker_threads = 1" => "worker_threads = 1".to_string(),
+                "grace_period_seconds = 300" => "grace_period_seconds = 0".to_string(),
                 "timeout_secs = 60" => "timeout_secs = 1".to_string(),
                 "max_inflight = 8" => "max_inflight = 1".to_string(),
                 "workers = 4" => "workers = 1".to_string(),
@@ -729,7 +788,10 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        parse(&text).expect("boundary minimums must pass");
+        let cfg = parse(&text).expect("boundary minimums must pass");
+        assert_eq!(cfg.server.upgrade_sock, "");
+        assert_eq!(cfg.server.pid_file, "");
+        assert_eq!(cfg.server.grace_period_seconds, 0);
     }
 
     /// trace.mode accepts `off` only in bench builds; this assertion runs on

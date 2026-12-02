@@ -19,15 +19,14 @@
 // PanicAudit issue.
 #![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 use atg_model::TurnRecord;
-use parking_lot::Mutex;
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 const QUEUE_CAPACITY: usize = 1024;
@@ -82,6 +81,67 @@ pub struct Exporter {
     /// `dropped` inflation); the runtime stays alive so a reload can
     /// enable export without a restart.
     enabled: Arc<AtomicBool>,
+    /// Bounded shutdown plumbing shared with the export loop (v0.4.1
+    /// zero-downtime retirement): the drain request, the deadline the first
+    /// `shutdown()` handed in, and a completion flag the plain-std main
+    /// thread can wait on after pingora's `run()` returned.
+    shutdown: Arc<Shutdown>,
+}
+
+/// The shutdown deadline: fixed when the first `shutdown(timeout)` is
+/// called, so the loop drains against the caller's budget (not whatever is
+/// left when the loop notices the request).
+#[derive(Clone, Copy)]
+struct ShutdownBudget {
+    started: Instant,
+    timeout: Duration,
+}
+
+impl ShutdownBudget {
+    fn remaining(self) -> Duration {
+        self.timeout.saturating_sub(self.started.elapsed())
+    }
+}
+
+/// Shutdown coordination between the plain-std caller (no ambient tokio
+/// runtime on the main thread) and the async export loop: a `Notify`
+/// request, the `OnceLock`-pinned budget, and a condvar completion the
+/// caller blocks on.
+#[derive(Default)]
+struct Shutdown {
+    /// Set by the first `shutdown()`; every later caller waits on the same
+    /// completion with its own (smaller) timeout.
+    budget: OnceLock<ShutdownBudget>,
+    /// Wake the loop's waits so the drain starts immediately (not on the
+    /// next 500 ms tick).
+    request: Notify,
+    /// `None` while the loop runs, `Some(drained)` once it returned.
+    completed: Mutex<Option<bool>>,
+    /// Wakes the blocking `shutdown()` callers.
+    completion: Condvar,
+}
+
+impl Shutdown {
+    /// The loop's shutdown wait: resolve the budget, waiting on the notify
+    /// permit if the request has not landed yet (the budget is published
+    /// before the notify, so a stored permit can never be the only signal —
+    /// but `notify_one` may still have raced ahead of this wait, hence the
+    /// re-check after every wake).
+    async fn requested(&self) -> ShutdownBudget {
+        loop {
+            if let Some(&budget) = self.budget.get() {
+                return budget;
+            }
+            self.request.notified().await;
+        }
+    }
+
+    /// Publish the outcome (drained within budget or not) and wake the
+    /// blocking callers.
+    fn finish(&self, drained: bool) {
+        *self.completed.lock() = Some(drained);
+        self.completion.notify_all();
+    }
 }
 
 impl Exporter {
@@ -105,6 +165,8 @@ impl Exporter {
         let max_inflight = Arc::new(AtomicU64::new(width as u64));
         let (tx, rx) = mpsc::channel::<Arc<TurnRecord>>(QUEUE_CAPACITY);
         let health2 = health.clone();
+        let shutdown = Arc::new(Shutdown::default());
+        let loop_shutdown = Arc::clone(&shutdown);
         let sema_delta = Arc::new(AtomicI64::new(0));
         let permits = Arc::new(Semaphore::new(width));
         let client = Arc::new(RwLock::new(reqwest_client()));
@@ -125,14 +187,19 @@ impl Exporter {
                 .enable_all()
                 .build()
                 .expect("export runtime");
-            rt.block_on(export_loop(
+            // The drained flag is the shutdown contract's completion signal:
+            // true = everything accepted was dispatched and the pool
+            // finished within the caller's budget.
+            let drained = rt.block_on(export_loop(
                 loop_target,
                 loop_client,
                 permits,
                 loop_sema_delta,
                 rx,
                 health2,
+                &loop_shutdown,
             ));
+            loop_shutdown.finish(drained);
         });
         Self {
             tx,
@@ -143,6 +210,7 @@ impl Exporter {
             client,
             sema_delta,
             enabled,
+            shutdown,
         }
     }
 
@@ -194,6 +262,13 @@ impl Exporter {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
+        // Shutdown has started: the loop is draining (or gone), so anything
+        // submitted from here on is counted dropped instead of queued —
+        // never blocked (still just a counter bump, fail-open).
+        if self.shutdown.budget.get().is_some() {
+            self.health.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         match self.tx.try_send(record) {
             Ok(()) => {}
             // Full: the 1024-slot queue is the backpressure point (unchanged).
@@ -203,6 +278,46 @@ impl Exporter {
                 self.health.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Bounded graceful stop (v0.4.1 zero-downtime retirement): stop
+    /// accepting records, ship everything accepted — the ≤32-record /
+    /// ≤500 ms tail batch included, through the same bounded flush path —
+    /// and wait for the in-flight pool, at most `timeout`.
+    ///
+    /// Called from the main thread after pingora's `run()` returned; there
+    /// is no ambient tokio runtime there, so the wait is a plain condvar
+    /// block, never an async join. Returns true iff the export loop
+    /// completed the drain within the budget; the first call's `timeout`
+    /// is the deadline the loop runs against, later calls only wait on the
+    /// same completion. Fail-open: on a false return (or a loop that died)
+    /// the tail is lost by design — the caller logs it and the process
+    /// still exits, and every unshipped record is counted (dropped/failed),
+    /// never lost silently. A repeat call after a completed shutdown
+    /// returns immediately.
+    pub fn shutdown(&self, timeout: Duration) -> bool {
+        let budget = ShutdownBudget {
+            started: Instant::now(),
+            timeout,
+        };
+        // First caller wins the deadline; the set happens-before the notify,
+        // so the loop cannot wake to a missing budget.
+        let _ = self.shutdown.budget.set(budget);
+        self.shutdown.request.notify_one();
+        let mut completed = self.shutdown.completed.lock();
+        while completed.is_none() {
+            let remaining = budget.remaining();
+            if remaining.is_zero() {
+                break;
+            }
+            let wait_result = self.shutdown.completion.wait_for(&mut completed, remaining);
+            if wait_result.timed_out() {
+                break;
+            }
+        }
+        // A completion published before the guard was reacquired wins,
+        // even if the wait also reached its deadline.
+        matches!(*completed, Some(true))
     }
 
     /// Records currently buffered in the export queue (occupancy of the
@@ -273,7 +388,8 @@ async fn export_loop(
     sema_delta: Arc<AtomicI64>,
     mut rx: mpsc::Receiver<Arc<TurnRecord>>,
     health: Arc<ExportHealth>,
-) {
+    shutdown: &Shutdown,
+) -> bool {
     // Memory bound and backpressure in one primitive: while every permit is
     // held the batcher parks on `acquire`, stops draining `rx`, and the
     // 1024-slot channel fills — the same loss point as before, but reached
@@ -285,11 +401,24 @@ async fn export_loop(
     // flushes); the remainder is retried on every pass until the semaphore
     // reaches the configured width.
     let mut pending_forget: usize = 0;
+    // Set when the shutdown signal preempts a wait below; drives the bounded
+    // drain after the loop (None = the plain channel-close stop path).
+    let mut budget: Option<ShutdownBudget> = None;
     loop {
-        match tokio::time::timeout(BATCH_INTERVAL, rx.recv()).await {
-            Ok(Some(rec)) => buf.push(rec),
-            Ok(None) => break, // channel closed
-            Err(_) => {}       // tick: flush if anything buffered
+        // Shutdown preempts both waits (biased select): the drain below
+        // closes the receiver, so the signal must never park behind a record
+        // wait that would only end on the next tick or batch.
+        tokio::select! {
+            biased;
+            b = shutdown.requested() => {
+                budget = Some(b);
+                break;
+            }
+            received = tokio::time::timeout(BATCH_INTERVAL, rx.recv()) => match received {
+                Ok(Some(rec)) => buf.push(rec),
+                Ok(None) => break, // channel closed
+                Err(_) => {}       // tick: flush if anything buffered
+            }
         }
         // A queued reload delta moves the semaphore toward
         // `export.max_inflight`: grows add permits now; a shrink forgets the
@@ -308,23 +437,21 @@ async fn export_loop(
         if buf.is_empty() || last_flush.elapsed() < BATCH_INTERVAL && buf.len() < BATCH_MAX {
             continue;
         }
-        let batch = std::mem::replace(&mut buf, Vec::with_capacity(BATCH_MAX));
         last_flush = Instant::now();
-        // One target load per batch: every flush task in the batch sees the
-        // same endpoint/auth even across a concurrent reload.
-        let batch_target = target.read().clone();
-        match batch_target {
-            Some(t) => {
-                let client = client.read().clone();
-                dispatch_batch(&permits, &mut pool, &client, &t, batch, &health).await;
+        // One target load per batch happens inside `dispatch_batch`, before
+        // any await — every flush task in the batch sees the same
+        // endpoint/auth even across a concurrent reload, and a disabled
+        // target (empty endpoint) is dropped (counted) there. Shutdown
+        // preempts only the pool-permit wait: the batch is still in `buf`
+        // then (ownership is taken only past that wait) and the drain below
+        // re-dispatches it.
+        tokio::select! {
+            biased;
+            b = shutdown.requested() => {
+                budget = Some(b);
+                break;
             }
-            None => {
-                // Export disabled: the batch is dropped (counted) — the
-                // loss is observable, the traffic is never blocked.
-                health
-                    .dropped
-                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
-            }
+            () = dispatch_batch(&permits, &mut pool, &client, &target, &mut buf, &health) => {}
         }
         // Reap finished tasks: a JoinSet holds every completed task's output
         // until it is joined, so an unreaped pool would grow without bound.
@@ -332,69 +459,107 @@ async fn export_loop(
             observe_join(joined);
         }
     }
-    // Shutdown (ATG #13 S4): the channel is closed and drained. Ship the tail
-    // batch through the same bounded path, then wait for every in-flight batch
-    // — the single-flusher code flushed the tail and abandoned whatever was
-    // still in flight.
-    if !buf.is_empty() {
-        // Clone the target OUT of the guard before awaiting: holding the
-        // lock across `dispatch_batch(..).await` would block a concurrent
-        // reload's `apply_target` write for a whole flush.
-        let tail_target = target.read().clone();
-        if let Some(t) = tail_target {
-            let client = client.read().clone();
-            dispatch_batch(&permits, &mut pool, &client, &t, buf, &health).await;
-        } else {
-            health
-                .dropped
-                .fetch_add(buf.len() as u64, Ordering::Relaxed);
+    // Graceful finish, shared by the two stop paths: ATG #13 S4 (every
+    // Sender dropped → channel close) and the v0.4.1 explicit shutdown
+    // (bounded drain below). Both ship the tail through the same bounded
+    // path, then wait for every in-flight batch — the single-flusher code
+    // flushed the tail and abandoned whatever was still in flight.
+    let finish = async {
+        if budget.is_some() {
+            // Explicit shutdown: producers may still hold Sender clones, so
+            // close the receiver to end the drain deterministically. Every
+            // submit from here on is rejected with Closed (and counted
+            // dropped by `submit()`); a thread already past submit's budget
+            // gate can still land one record — this sweep catches it.
+            rx.close();
+            while let Ok(rec) = rx.try_recv() {
+                buf.push(rec);
+                if buf.len() >= BATCH_MAX {
+                    dispatch_batch(&permits, &mut pool, &client, &target, &mut buf, &health).await;
+                }
+            }
         }
-    }
-    while let Some(joined) = pool.join_next().await {
-        observe_join(joined);
+        if !buf.is_empty() {
+            dispatch_batch(&permits, &mut pool, &client, &target, &mut buf, &health).await;
+        }
+        while let Some(joined) = pool.join_next().await {
+            observe_join(joined);
+        }
+    };
+    if let Some(budget) = budget {
+        if tokio::time::timeout(budget.remaining(), finish)
+            .await
+            .is_ok()
+        {
+            true
+        } else {
+            // Timed out: aborting `finish` leaves the pool to be dropped with
+            // this function — each aborted flush's `FlushBooking` books its
+            // batch as failed — and whatever is still buffered or queued is
+            // counted dropped here (fail-open still counts).
+            let mut lost = buf.len() as u64;
+            while rx.try_recv().is_ok() {
+                lost += 1;
+            }
+            health.dropped.fetch_add(lost, Ordering::Relaxed);
+            false
+        }
+    } else {
+        finish.await;
+        true
     }
 }
 
 /// Hand one batch to the flush pool.
 ///
-/// Parks on a pool permit first: that await is the backpressure (producers
-/// keep filling the bounded channel meanwhile, and `submit()` counts what
-/// does not fit).
+/// Loads the batch's target first (a disabled target — empty endpoint — is
+/// dropped and counted here, the traffic is never blocked), then parks on a
+/// pool permit: that await is the backpressure (producers keep filling the
+/// bounded channel meanwhile, and `submit()` counts what does not fit). The
+/// batch is taken out of `buf` only past that wait, so a shutdown that
+/// preempts the wait leaves it queued for the drain to re-dispatch.
 async fn dispatch_batch(
     permits: &Arc<Semaphore>,
     pool: &mut JoinSet<()>,
-    client: &reqwest::Client,
-    target: &Arc<FlushTarget>,
-    batch: Vec<Arc<TurnRecord>>,
+    client: &RwLock<reqwest::Client>,
+    target: &RwLock<Option<Arc<FlushTarget>>>,
+    buf: &mut Vec<Arc<TurnRecord>>,
     health: &Arc<ExportHealth>,
 ) {
+    // One target load per batch, both guards dropped before the first await:
+    // holding the target lock across the permit wait would block a
+    // concurrent reload's `apply_target` write for a whole flush.
+    let batch_target = target.read().clone();
+    let Some(target) = batch_target else {
+        health
+            .dropped
+            .fetch_add(buf.len() as u64, Ordering::Relaxed);
+        buf.clear();
+        return;
+    };
+    let client = client.read().clone();
     let permit = match Arc::clone(permits).acquire_owned().await {
         Ok(permit) => permit,
         // Unreachable: this loop owns the semaphore and never closes it. If it
         // ever happened the batch would be booked as failed rather than
         // dropped uncounted (fail-open still counts).
         Err(_closed) => {
-            health
-                .failed
-                .fetch_add(batch.len() as u64, Ordering::Relaxed);
+            health.failed.fetch_add(buf.len() as u64, Ordering::Relaxed);
+            buf.clear();
             return;
         }
     };
-    let records = batch.len();
+    let records = buf.len();
     health.inflight.fetch_add(1, Ordering::Relaxed);
-    let client = client.clone();
-    let target = Arc::clone(target);
-    let health = health.clone();
+    let batch = std::mem::replace(buf, Vec::with_capacity(BATCH_MAX));
+    // Owned from the start: the spawned future is 'static, so it cannot
+    // borrow `health` — the booking carries its own Arc clone (and permit).
+    let mut booking = FlushBooking::enter(health, records, permit);
     pool.spawn(async move {
-        // Held for the whole flush and released on the normal path and during
-        // an unwind alike (a dropped permit frees the slot), so a panicking
-        // batch can never wedge the pool.
-        let _permit = permit;
-        let mut booking = FlushBooking::enter(&health, records);
-        flush_batch(&client, &target, &batch, &health).await;
+        flush_batch(&client, &target, &batch, &booking.health).await;
         // Reached the end: `flush_batch` booked the batch itself (exported on
         // 2xx, failed otherwise). Disarm; the drop releases the gauge.
-        booking.completed = true;
+        booking.disarm();
     });
 }
 
@@ -402,23 +567,36 @@ async fn dispatch_batch(
 ///
 /// The v0.3.8 invariant — a panic in one flush must not stop the export
 /// subsystem — is structural now (each batch is an independent `JoinSet`
-/// task and the batcher keeps dispatching), but booking a panicked batch
-/// (`failed += records`, `panicked += 1`) needs the batch length, which lives
-/// only inside the task. `Drop` runs during the unwind, so the booking is
-/// written there; the normal path disarms it.
+/// task and the batcher keeps dispatching), but booking a batch that never
+/// reached `flush_batch`'s own accounting needs the batch length, which
+/// lives only inside the task. `Drop` runs during the unwind and on a
+/// shutdown cancellation alike (an aborted future never reaches its final
+/// await), so the booking is written there; the normal path disarms it. The
+/// pool permit rides along and is released on every one of those paths.
 struct FlushBooking {
     health: Arc<ExportHealth>,
     records: usize,
     completed: bool,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl FlushBooking {
-    fn enter(health: &Arc<ExportHealth>, records: usize) -> Self {
+    fn enter(health: &Arc<ExportHealth>, records: usize, permit: OwnedSemaphorePermit) -> Self {
         Self {
             health: Arc::clone(health),
             records,
             completed: false,
+            _permit: permit,
         }
+    }
+
+    /// Disarm the booking on the normal path: `flush_batch` has booked the
+    /// batch itself, only the gauge/permit release is left to Drop. A method
+    /// (store through `&mut self`) rather than a field assignment at the call
+    /// site — the latter trips rustc's unused_assignments, which cannot see
+    /// the Drop read.
+    fn disarm(&mut self) {
+        self.completed = true;
     }
 }
 
@@ -431,15 +609,20 @@ impl Drop for FlushBooking {
         self.health
             .failed
             .fetch_add(self.records as u64, Ordering::Relaxed);
-        self.health.panicked.fetch_add(1, Ordering::Relaxed);
-        // Best-effort write: this Drop can run while unwinding, and a failed
-        // write inside a panicking Drop aborts the process — the outage
-        // fail-open exists to prevent. (`eprintln!` panics on a write error.)
-        let _ = writeln!(
-            std::io::stderr(),
-            "OTLP export pool: flush panicked — batch dropped ({} records), export continues",
-            self.records
-        );
+        if std::thread::panicking() {
+            self.health.panicked.fetch_add(1, Ordering::Relaxed);
+            // Best-effort write: this Drop can run while unwinding, and a failed
+            // write inside a panicking Drop aborts the process — the outage
+            // fail-open exists to prevent. (`eprintln!` panics on a write error.)
+            let _ = writeln!(
+                std::io::stderr(),
+                "OTLP export pool: flush panicked — batch dropped ({} records), export continues",
+                self.records
+            );
+        }
+        // A shutdown cancellation (no unwind) is booked failed above, without
+        // the panic count or the stderr line — the batch is as lost as any
+        // endpoint failure, and the timeout path already reported the drop.
     }
 }
 
@@ -1297,6 +1480,7 @@ mod tests {
                 client: Arc::new(RwLock::new(reqwest_client())),
                 sema_delta: Arc::new(AtomicI64::new(0)),
                 enabled: Arc::new(AtomicBool::new(false)),
+                shutdown: Arc::new(Shutdown::default()),
             },
             rx,
         )
